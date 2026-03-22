@@ -1,0 +1,311 @@
+/**
+ * aphtml – Page Registry
+ *
+ * Manages named HTML pages rendered in WebViews.
+ *
+ * Each page starts with an AP-PAGE-HEADER block that the AI can read
+ * to understand what the page does and which modules it uses.
+ *
+ * Lifecycle:
+ *   create  → store + inject AP-PAGE-HEADER
+ *   update  → patch HTML (full or selector-based)
+ *   show    → send to WebView via bridge
+ *   get     → return full HTML (for AI to read before editing)
+ *   list    → return metadata of all pages
+ *   search  → text-based search across names/summaries
+ *   delete  → remove from storage
+ */
+
+import type {
+  StorageAdapter,
+  BridgeAdapter,
+  ApPage,
+  PageMeta,
+} from "../types";
+import {
+  parsePageHeader,
+  generatePageHeader,
+  hasPageHeader,
+  stripPageHeader,
+} from "../header";
+import { BRIDGE_CLIENT_JS } from "../bridge/adapter";
+import type { LiveBridge } from "../bridge/live-bridge";
+
+export interface CreatePageOptions {
+  html: string;
+  title?: string;
+  appName?: string;
+  summary?: string;
+  /** Module names from the registry that this page references */
+  modules?: string[];
+  /** NavSlot id where this page should be displayed */
+  slot?: string;
+  /** PageTemplate id used to scaffold this page */
+  template?: string;
+  /** If true, skip injecting the AP-PAGE-HEADER (use when HTML already has one) */
+  skipHeader?: boolean;
+}
+
+export interface UpdatePageOptions {
+  /**
+   * Fully replace the page HTML.
+   * Mutually exclusive with `selector` + `html`.
+   */
+  fullHtml?: string;
+  /**
+   * CSS selector targeting the element to replace.
+   * Must be combined with `html`.
+   */
+  selector?: string;
+  /** Replacement outerHTML for the matched element */
+  html?: string;
+  /** Inline script to evaluate inside the live page */
+  evalScript?: string;
+}
+
+export class PageRegistry {
+  constructor(
+    private storage: StorageAdapter,
+    private bridge?: BridgeAdapter
+  ) {}
+
+  // -------------------------------------------------------------------------
+  // Create
+  // -------------------------------------------------------------------------
+
+  async create(name: string, opts: CreatePageOptions): Promise<ApPage> {
+    const now = new Date().toISOString();
+    let html = opts.html;
+    let meta: PageMeta;
+
+    const parsed = parsePageHeader(html);
+    if (parsed) {
+      meta = {
+        name: parsed.name || name,
+        title: parsed.title ?? opts.title,
+        appName: parsed.appName ?? opts.appName,
+        summary: parsed.summary ?? opts.summary,
+        modules: parsed.modules.length ? parsed.modules : (opts.modules ?? []),
+        slot: opts.slot,
+        template: opts.template,
+        createdAt: now,
+        updatedAt: now,
+      };
+    } else {
+      meta = {
+        name,
+        title: opts.title,
+        appName: opts.appName,
+        summary: opts.summary ?? "",
+        modules: opts.modules ?? [],
+        slot: opts.slot,
+        template: opts.template,
+        createdAt: now,
+        updatedAt: now,
+      };
+      if (!opts.skipHeader) {
+        const header = generatePageHeader(meta);
+        html = `${header}\n${html}`;
+      }
+    }
+
+    const page: ApPage = { name: meta.name, html, meta };
+    await this.storage.savePage(page);
+    return page;
+  }
+
+  // -------------------------------------------------------------------------
+  // Read
+  // -------------------------------------------------------------------------
+
+  async get(name: string): Promise<ApPage | null> {
+    return this.storage.getPage(name);
+  }
+
+  async list(): Promise<PageMeta[]> {
+    return this.storage.listPages();
+  }
+
+  /** Search pages by keyword in name / summary / appName */
+  async search(query: string): Promise<PageMeta[]> {
+    const all = await this.storage.listPages();
+    const q = query.toLowerCase();
+    return all.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        (p.summary?.toLowerCase().includes(q) ?? false) ||
+        (p.appName?.toLowerCase().includes(q) ?? false) ||
+        (p.title?.toLowerCase().includes(q) ?? false)
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Update
+  // -------------------------------------------------------------------------
+
+  async update(name: string, opts: UpdatePageOptions): Promise<ApPage> {
+    const existing = await this.storage.getPage(name);
+    if (!existing) throw new Error(`Page "${name}" not found. Use create first.`);
+
+    const now = new Date().toISOString();
+
+    if (opts.fullHtml !== undefined) {
+      // Full replacement – re-parse or re-inject header
+      const newMeta: PageMeta = { ...existing.meta, updatedAt: now };
+      let html = opts.fullHtml;
+
+      if (!hasPageHeader(html)) {
+        const header = generatePageHeader(newMeta);
+        html = `${header}\n${html}`;
+      } else {
+        const parsed = parsePageHeader(html);
+        if (parsed) {
+          newMeta.modules = parsed.modules.length ? parsed.modules : newMeta.modules;
+          newMeta.summary = parsed.summary ?? newMeta.summary;
+        }
+      }
+
+      const updated: ApPage = { name, html, meta: newMeta };
+      await this.storage.savePage(updated);
+
+      if (this.bridge) {
+        await this.bridge.showPage(name, this.injectBridgeJs(html, name));
+      }
+      return updated;
+    }
+
+    // Partial update via browser-side selector patch
+    if (opts.selector && opts.html !== undefined) {
+      if (this.bridge) {
+        await this.bridge.patchPage(name, opts.selector, opts.html);
+      }
+      // Also update the stored HTML naively (string mutation)
+      const updatedHtml = naiveReplaceSelector(
+        existing.html,
+        opts.selector,
+        opts.html
+      );
+      const updated: ApPage = {
+        name,
+        html: updatedHtml,
+        meta: { ...existing.meta, updatedAt: now },
+      };
+      await this.storage.savePage(updated);
+      return updated;
+    }
+
+    // Eval-only update
+    if (opts.evalScript && this.bridge) {
+      await this.bridge.evalScript(name, opts.evalScript);
+    }
+
+    return existing;
+  }
+
+  // -------------------------------------------------------------------------
+  // Show (display in WebView via bridge)
+  // -------------------------------------------------------------------------
+
+  async show(name: string): Promise<void> {
+    if (!this.bridge) throw new Error("No bridge configured. Provide a BridgeAdapter.");
+    const page = await this.storage.getPage(name);
+    if (!page) throw new Error(`Page "${name}" not found.`);
+    await this.bridge.showPage(name, this.injectBridgeJs(page.html, name));
+  }
+
+  async close(name: string): Promise<void> {
+    if (!this.bridge) throw new Error("No bridge configured.");
+    await this.bridge.closePage(name);
+  }
+
+  /**
+   * Evaluate JavaScript in the live WebView and return the result.
+   * Requires LiveBridge (or a bridge that implements evalScript with return value).
+   */
+  async evalScript(name: string, script: string): Promise<unknown> {
+    if (!this.bridge) throw new Error("No bridge configured.");
+    return this.bridge.evalScript(name, script);
+  }
+
+  /**
+   * Capture a screenshot of the live WebView.
+   * Requires LiveBridge or a bridge that implements screenshotPage().
+   * Returns a base64 data URL (image/png).
+   */
+  async screenshotPage(name: string): Promise<string> {
+    if (!this.bridge) throw new Error("No bridge configured.");
+    if (!this.bridge.screenshotPage) {
+      throw new Error("Current bridge does not support screenshotPage(). Use LiveBridge.");
+    }
+    return this.bridge.screenshotPage(name);
+  }
+
+  /**
+   * Start video recording of the live WebView (canvas pages only).
+   */
+  async startRecording(name: string): Promise<void> {
+    if (!this.bridge) throw new Error("No bridge configured.");
+    if (!this.bridge.startRecording) {
+      throw new Error("Current bridge does not support startRecording(). Use LiveBridge.");
+    }
+    return this.bridge.startRecording(name);
+  }
+
+  /**
+   * Stop video recording and return base64 video/webm data URL.
+   */
+  async stopRecording(name: string): Promise<string> {
+    if (!this.bridge) throw new Error("No bridge configured.");
+    if (!this.bridge.stopRecording) {
+      throw new Error("Current bridge does not support stopRecording(). Use LiveBridge.");
+    }
+    return this.bridge.stopRecording(name);
+  }
+
+  // -------------------------------------------------------------------------
+  // Delete
+  // -------------------------------------------------------------------------
+
+  async delete(name: string): Promise<boolean> {
+    return this.storage.deletePage(name);
+  }
+
+  // -------------------------------------------------------------------------
+  // Helpers
+  // -------------------------------------------------------------------------
+
+  private injectBridgeJs(html: string, pageId?: string): string {
+    // If bridge is a LiveBridge, inject a per-page live-client script (with pageId)
+    // Otherwise fall back to the generic BRIDGE_CLIENT_JS
+    const bridge = this.bridge as LiveBridge | undefined;
+    const tag = (bridge && typeof bridge.buildClientScript === "function")
+      ? bridge.buildClientScript(pageId ?? "unknown")
+      : BRIDGE_CLIENT_JS;
+    const idx = html.lastIndexOf("</body>");
+    if (idx >= 0) {
+      return html.slice(0, idx) + "\n" + tag + "\n" + html.slice(idx);
+    }
+    return html + "\n" + tag;
+  }
+}
+
+/**
+ * Naive string-level selector replacement for stored HTML.
+ * Falls back to appending a comment when the selector can't be found.
+ *
+ * Note: This is a server-side best-effort approximation.
+ * The live DOM patch (via bridge.patchPage) is authoritative.
+ */
+function naiveReplaceSelector(html: string, selector: string, replacement: string): string {
+  // For id selectors (#foo) we can do a simple regex swap
+  const idMatch = selector.match(/^#([\w-]+)$/);
+  if (idMatch) {
+    const id = idMatch[1];
+    const re = new RegExp(`<[^>]+\\s+id=["']${id}["'][^>]*>.*?</[^>]+>`, "s");
+    if (re.test(html)) {
+      return html.replace(re, replacement);
+    }
+  }
+  // Generic fallback: append a comment noting the patch location
+  return html + `\n<!-- aphtml patch: ${selector} -->\n${replacement}`;
+}
