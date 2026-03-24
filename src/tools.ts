@@ -90,8 +90,7 @@ export const AP_TOOLS: ApTool[] = [
     name: "update_page",
     description:
       "Update an existing page. Use 'full_html' to replace the entire content, " +
-      "or 'selector' + 'html' for a targeted partial update (recommended for small changes). " +
-      "Partial updates are applied live in the WebView via the bridge. " +
+      "or 'diff' for a partial update using unified diff format (recommended for small changes — saves tokens). " +
       "Creates a new version automatically. Use 'from_version' to branch from a specific version.",
     inputSchema: {
       type: "object",
@@ -104,13 +103,16 @@ export const AP_TOOLS: ApTool[] = [
           type: "string",
           description: "New full HTML. Replaces the entire page content.",
         },
-        selector: {
+        diff: {
           type: "string",
-          description: "CSS selector of the element to replace (e.g. '#main-chart', '.header').",
-        },
-        html: {
-          type: "string",
-          description: "Replacement outerHTML for the matched element.",
+          description:
+            "Unified diff (like 'git diff') to apply to the current page HTML. " +
+            "Use @@ hunk headers with context lines. Example:\n" +
+            "@@ -10,3 +10,3 @@\n" +
+            " <div id=\"app\">\n" +
+            "-  <h1>Old Title</h1>\n" +
+            "+  <h1>New Title</h1>\n" +
+            " </div>",
         },
         eval_script: {
           type: "string",
@@ -486,8 +488,7 @@ export async function executeToolCall(
       case "update_page": {
         const page = await pages.update(String(args.name), {
           fullHtml: args.full_html ? String(args.full_html) : undefined,
-          selector: args.selector ? String(args.selector) : undefined,
-          html: args.html !== undefined ? String(args.html) : undefined,
+          diff: args.diff ? String(args.diff) : undefined,
           evalScript: args.eval_script ? String(args.eval_script) : undefined,
           fromVersion: args.from_version ? String(args.from_version) : undefined,
         });

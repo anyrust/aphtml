@@ -245,16 +245,20 @@ describe("update_page", () => {
     expect(page!.html).toContain("Updated");
   });
 
-  it("partial selector patch calls bridge", async () => {
-    const { ap, bridge } = makeApHtml();
+  it("diff-based partial update applies changes", async () => {
+    const { ap, storage } = makeApHtml();
     await ap.exec("create_page", { name: "q", html: SIMPLE_HTML });
     await ap.exec("update_page", {
       name: "q",
-      selector: "#app",
-      html: "<div id='app'><p>Patched!</p></div>",
+      diff: [
+        "@@ -4,1 +4,1 @@",
+        "-<body><div id=\"app\"><p>Hello World</p></div></body>",
+        "+<body><div id=\"app\"><p>Patched!</p></div></body>",
+      ].join("\n"),
     });
-    const patchCall = bridge.calls.find((c) => c.method === "patchPage");
-    expect(patchCall).toBeDefined();
+    const page = await storage.getPage("q");
+    expect(page!.html).toContain("Patched!");
+    expect(page!.html).not.toContain("Hello World");
   });
 });
 

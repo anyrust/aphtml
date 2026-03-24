@@ -221,7 +221,7 @@ describe("ApHtml + LiveBridge end-to-end", () => {
     expect(cmd.html).toContain(`ws://localhost:${port}/__aphtml`);
   });
 
-  it("update_page selector patch is sent live to WebView", async () => {
+  it("update_page diff patch is sent live to WebView", async () => {
     await ap.exec("create_page", {
       name: "feed",
       html: "<html><body><div id='feed'>Old</div></body></html>",
@@ -232,14 +232,17 @@ describe("ApHtml + LiveBridge end-to-end", () => {
 
     await ap.exec("update_page", {
       name: "feed",
-      selector: "#feed",
-      html: "<div id='feed'>Updated!</div>",
+      diff: [
+        "@@ -1,1 +1,1 @@",
+        "-<html><body><div id='feed'>Old</div></body></html>",
+        "+<html><body><div id='feed'>Updated!</div></body></html>",
+      ].join("\n"),
     });
     await new Promise((r) => setTimeout(r, 80));
 
+    // Diff-based update triggers a full re-show
     const cmd = JSON.parse(received[0]);
-    expect(cmd.type).toBe("patch");
-    expect(cmd.selector).toBe("#feed");
+    expect(cmd.type).toBe("full");
     expect(cmd.html).toContain("Updated!");
   });
 });

@@ -154,13 +154,11 @@ export class RemotePageBridge {
       }
 
       case "page.update": {
-        if (params.fullHtml !== undefined) {
-          await pages.update(name, { fullHtml: params.fullHtml as string });
-        } else if (params.selector && params.html !== undefined) {
-          await pages.update(name, {
-            selector: params.selector as string,
-            html: params.html as string,
-          });
+        if (params.fullHtml !== undefined || params.full_html !== undefined) {
+          const html = (params.fullHtml ?? params.full_html) as string;
+          await pages.update(name, { fullHtml: html });
+        } else if (params.diff !== undefined) {
+          await pages.update(name, { diff: params.diff as string });
         }
         this.log("info", `Remote updated page: ${name}`);
         break;

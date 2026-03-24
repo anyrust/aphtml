@@ -89,23 +89,24 @@ describe("RemotePageBridge", () => {
     expect(page!.html).toContain("Updated by Cloud");
   });
 
-  test("page.update with selector patches specific element", async () => {
+  test("page.update with diff applies partial changes", async () => {
     await pages.create("widget-page", {
       html: '<html><body><div id="counter">0</div></body></html>',
     });
 
     transport.emitNotification("page.update", {
       name: "widget-page",
-      selector: "#counter",
-      html: '<div id="counter">42</div>',
+      diff: [
+        "@@ -1,1 +1,1 @@",
+        '-<html><body><div id="counter">0</div></body></html>',
+        '+<html><body><div id="counter">42</div></body></html>',
+      ].join("\n"),
     });
 
     await tick();
 
-    // MockBridge should have received a patchPage call
-    const patch = bridge.calls.find(c => c.method === "patchPage");
-    expect(patch).toBeDefined();
-    expect(patch!.args[1]).toBe("#counter");
+    const page = await storage.getPage("widget-page");
+    expect(page!.html).toContain("42");
   });
 
   test("page.show displays existing page", async () => {
@@ -298,8 +299,7 @@ describe("Dual-writer: local AI + remote instance", () => {
     // 3. Remote AI (OpenClaw) pushes an update
     transport.emitNotification("page.update", {
       name: "sheet",
-      selector: "table",
-      html: "<table><tr><td>A1</td><td>B1</td></tr><tr><td>SUM</td><td>42</td></tr></table>",
+      full_html: "<html><body><table><tr><td>A1</td><td>B1</td></tr><tr><td>SUM</td><td>42</td></tr></table></body></html>",
     });
     await tick();
 
@@ -417,21 +417,21 @@ describe("Scenario: user asks to calculate a table", () => {
     // → OpenClaw daemon pushes page.update notification back
     transport.emitNotification("page.update", {
       name: "table-page",
-      selector: "#result",
-      html: '<div id="result"><strong>合計: 30</strong></div>',
+      diff: [
+        "@@ -1,1 +1,1 @@",
+        '-<html><body><table id="data"><tr><td>10</td></tr><tr><td>20</td></tr></table><div id="result"></div></body></html>',
+        '+<html><body><table id="data"><tr><td>10</td></tr><tr><td>20</td></tr></table><div id="result"><strong>合計: 30</strong></div></body></html>',
+      ].join("\n"),
     });
     await tick();
 
-    // 4. Verify the WebView was patched
-    const patchCall = webview.calls.find(
-      c => c.method === "patchPage" && c.args[1] === "#result"
-    );
-    expect(patchCall).toBeDefined();
-    expect(patchCall!.args[2]).toContain("合計: 30");
+    // 4. Verify the page was updated with diff content
+    const page = await ap.exec("get_page", { name: "table-page" }) as any;
+    expect(page.ok).toBe(true);
+    expect(page.data.html).toContain("合計: 30");
 
     // 5. Local AI can still read/modify the same page
-    const page = await ap.exec("get_page", { name: "table-page" });
-    expect(page.ok).toBe(true);
+    expect(page.data.meta.version).toBeDefined();
 
     remoteBridge.stop();
   });

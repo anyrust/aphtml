@@ -8,7 +8,7 @@
  *
  * Lifecycle:
  *   create  → store + inject AP-PAGE-HEADER
- *   update  → patch HTML (full or selector-based)
+ *   update  → patch HTML (full or diff-based)
  *   show    → send to WebView via bridge
  *   get     → return full HTML (for AI to read before editing)
  *   list    → return metadata of all pages
@@ -50,16 +50,14 @@ export interface CreatePageOptions {
 export interface UpdatePageOptions {
   /**
    * Fully replace the page HTML.
-   * Mutually exclusive with `selector` + `html`.
+   * Mutually exclusive with `diff`.
    */
   fullHtml?: string;
   /**
-   * CSS selector targeting the element to replace.
-   * Must be combined with `html`.
+   * Unified diff (git diff format) to apply to the current page HTML.
+   * Only changed lines need to be specified — saves tokens on large pages.
    */
-  selector?: string;
-  /** Replacement outerHTML for the matched element */
-  html?: string;
+  diff?: string;
   /** Inline script to evaluate inside the live page */
   evalScript?: string;
   /** Branch from this version instead of HEAD (creates a branch version like "1.0") */
@@ -209,30 +207,30 @@ export class PageRegistry {
       return updated;
     }
 
-    // Partial update via browser-side selector patch
-    if (opts.selector && opts.html !== undefined) {
-      const nextVersion = await this.nextVersion(name);
-      if (this.bridge) {
-        await this.bridge.patchPage(name, opts.selector, opts.html);
-      }
-      // Also update the stored HTML naively (string mutation)
-      const updatedHtml = naiveReplaceSelector(
-        existing.html,
-        opts.selector,
-        opts.html
-      );
+    // Partial update via unified diff
+    if (opts.diff) {
+      const nextVersion = await this.nextVersion(name, opts.fromVersion);
+      const parentVersion = opts.fromVersion ?? existing.version;
+      const patchedHtml = applyUnifiedDiff(existing.html, opts.diff);
+
+      const newMeta: PageMeta = {
+        ...existing.meta,
+        updatedAt: now,
+        version: nextVersion,
+        parentVersion,
+      };
+
       const updated: ApPage = {
         name,
-        html: updatedHtml,
-        meta: {
-          ...existing.meta,
-          updatedAt: now,
-          version: nextVersion,
-          parentVersion: existing.version,
-        },
+        html: patchedHtml,
+        meta: newMeta,
         version: nextVersion,
       };
       await this.storage.savePage(updated);
+
+      if (this.bridge) {
+        await this.bridge.showPage(name, this.injectBridgeJs(patchedHtml, name));
+      }
       await this.attachVersions(updated);
       return updated;
     }
@@ -368,23 +366,116 @@ export class PageRegistry {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Unified Diff Applier
+// ---------------------------------------------------------------------------
+
+interface DiffHunk {
+  oldStart: number;
+  oldCount: number;
+  newStart: number;
+  newCount: number;
+  lines: string[];
+}
+
 /**
- * Naive string-level selector replacement for stored HTML.
- * Falls back to appending a comment when the selector can't be found.
+ * Apply a unified diff (git diff format) to the original text.
  *
- * Note: This is a server-side best-effort approximation.
- * The live DOM patch (via bridge.patchPage) is authoritative.
+ * Accepts full unified diffs (with --- / +++ headers) or bare hunks
+ * (just @@ lines and context/add/remove lines). This is intentionally
+ * lenient to handle the slight variations LLMs may produce.
  */
-function naiveReplaceSelector(html: string, selector: string, replacement: string): string {
-  // For id selectors (#foo) we can do a simple regex swap
-  const idMatch = selector.match(/^#([\w-]+)$/);
-  if (idMatch) {
-    const id = idMatch[1];
-    const re = new RegExp(`<[^>]+\\s+id=["']${id}["'][^>]*>.*?</[^>]+>`, "s");
-    if (re.test(html)) {
-      return html.replace(re, replacement);
+export function applyUnifiedDiff(original: string, diff: string): string {
+  const hunks = parseHunks(diff);
+  if (hunks.length === 0) {
+    throw new Error("No valid diff hunks found. Expected unified diff format with @@ headers.");
+  }
+
+  const origLines = original.split("\n");
+  // Apply hunks in reverse order so line numbers stay valid
+  const sorted = [...hunks].sort((a, b) => b.oldStart - a.oldStart);
+
+  for (const hunk of sorted) {
+    const start = hunk.oldStart - 1; // 0-indexed
+    // Collect the expected removals/context to verify alignment
+    const removeLines: string[] = [];
+    const addLines: string[] = [];
+    for (const line of hunk.lines) {
+      const code = line.slice(1);
+      if (line.startsWith("-")) {
+        removeLines.push(code);
+      } else if (line.startsWith("+")) {
+        addLines.push(code);
+      } else {
+        // Context line — part of both old and new
+        removeLines.push(code);
+        addLines.push(code);
+      }
+    }
+
+    // Try exact position first, fall back to fuzzy search
+    let matchIndex = tryMatch(origLines, removeLines, start);
+    if (matchIndex < 0) {
+      matchIndex = fuzzyFind(origLines, removeLines, start);
+    }
+    if (matchIndex < 0) {
+      throw new Error(
+        `Diff hunk @@ -${hunk.oldStart},${hunk.oldCount} could not be located in the page. ` +
+        `Context lines do not match.`
+      );
+    }
+
+    origLines.splice(matchIndex, removeLines.length, ...addLines);
+  }
+
+  return origLines.join("\n");
+}
+
+function parseHunks(diff: string): DiffHunk[] {
+  const lines = diff.split("\n");
+  const hunks: DiffHunk[] = [];
+  let current: DiffHunk | null = null;
+
+  for (const line of lines) {
+    // Match @@ -oldStart[,oldCount] +newStart[,newCount] @@
+    const hunkHeader = line.match(/^@@\s+-(?:(\d+))(?:,(\d+))?\s+\+(?:(\d+))(?:,(\d+))?\s+@@/);
+    if (hunkHeader) {
+      if (current) hunks.push(current);
+      current = {
+        oldStart: parseInt(hunkHeader[1], 10),
+        oldCount: hunkHeader[2] !== undefined ? parseInt(hunkHeader[2], 10) : 1,
+        newStart: parseInt(hunkHeader[3], 10),
+        newCount: hunkHeader[4] !== undefined ? parseInt(hunkHeader[4], 10) : 1,
+        lines: [],
+      };
+      continue;
+    }
+    // Skip --- / +++ file headers
+    if (line.startsWith("--- ") || line.startsWith("+++ ")) continue;
+    // Diff body lines
+    if (current && (line.startsWith("+") || line.startsWith("-") || line.startsWith(" "))) {
+      current.lines.push(line);
     }
   }
-  // Generic fallback: append a comment noting the patch location
-  return html + `\n<!-- aphtml patch: ${selector} -->\n${replacement}`;
+  if (current) hunks.push(current);
+  return hunks;
+}
+
+/** Check if removeLines match origLines starting at `pos` */
+function tryMatch(origLines: string[], removeLines: string[], pos: number): number {
+  if (pos < 0 || pos + removeLines.length > origLines.length) return -1;
+  for (let i = 0; i < removeLines.length; i++) {
+    if (origLines[pos + i] !== removeLines[i]) return -1;
+  }
+  return pos;
+}
+
+/** Fuzzy search: scan ±50 lines around the expected position */
+function fuzzyFind(origLines: string[], removeLines: string[], hint: number): number {
+  const maxDrift = 50;
+  for (let d = 1; d <= maxDrift; d++) {
+    if (tryMatch(origLines, removeLines, hint - d) >= 0) return hint - d;
+    if (tryMatch(origLines, removeLines, hint + d) >= 0) return hint + d;
+  }
+  return -1;
 }

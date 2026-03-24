@@ -123,7 +123,7 @@ for (const call of completion.choices[0].message.tool_calls ?? []) {
 | Tool | Description |
 |---|---|
 | `create_page` | Create a new HTML page; auto-injects `AP-PAGE-HEADER`. Returns version `"0"`. |
-| `update_page` | Full replace or targeted selector patch. Auto-increments version. Optional `from_version` for branching. |
+| `update_page` | Full replace or **unified diff** partial update (saves tokens). Auto-increments version. Optional `from_version` for branching. |
 | `show_page` | Display page in WebView via bridge |
 | `get_page` | Read full HTML + version history. Optional `version` param to retrieve a specific version. |
 | `list_pages` | List all pages with metadata, versions |
@@ -341,11 +341,14 @@ await ap.exec("create_page", {
 // Show it (pushes full HTML to any connected WebView)
 await ap.exec("show_page", { name: "dashboard" });
 
-// Later – LLM patches just the chart element, live, no page reload
+// Later – LLM patches just the chart element via diff, live, no page reload
 await ap.exec("update_page", {
   name: "dashboard",
-  selector: "#chart",
-  html: `<div id="chart"><canvas id="c"></canvas></div>`,
+  diff: [
+    "@@ -1,1 +1,1 @@",
+    '-<div id="chart">Loading...</div>',
+    '+<div id="chart"><canvas id="c"></canvas></div>',
+  ].join("\n"),
 });
 
 // Or run JS directly in the live WebView
@@ -377,7 +380,6 @@ window.__aphtml.post("form:submit",  { name: "Alice", age: 30 });
 | Message | Effect |
 |---|---|
 | `{ type: "full", html }` | Replace entire page (document.open/write) |
-| `{ type: "patch", selector, html }` | Replace `el.outerHTML` for matching element |
 | `{ type: "eval", script }` | Execute arbitrary JS in the page |
 | `{ type: "close" }` | Navigate back / close tab |
 
@@ -399,6 +401,7 @@ export class RNBridge implements BridgeAdapter {
     // navigate to WebView screen and set HTML source
   }
   async patchPage(pageId: string, selector: string, html: string): Promise<boolean> {
+    // Low-level DOM patch (still available for direct bridge usage)
     // ref.current.injectJavaScript(`document.querySelector(...).outerHTML = ...`)
     return true;
   }
@@ -465,7 +468,7 @@ const { bridge, rpc } = ap.connectInstance(transport, {
 
 // Now the cloud instance can push pages:
 //   { method: "page.create", params: { name: "dashboard", html: "..." } }
-//   { method: "page.update", params: { name: "dashboard", selector: "#chart", html: "..." } }
+//   { method: "page.update", params: { name: "dashboard", diff: "@@ -1,1 +1,1 @@\n-...\n+..." } }
 //   { method: "page.show",   params: { name: "dashboard" } }
 
 // And pages can call back to the instance (via rpcFilter whitelist):

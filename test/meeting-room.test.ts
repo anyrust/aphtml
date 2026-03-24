@@ -65,7 +65,7 @@ describe("Single-coordinator architecture", () => {
     expect(page!.html).toContain("Markets Rally");
   });
 
-  test("coordinator streams incremental updates to specific selectors", async () => {
+  test("coordinator streams incremental updates via diff", async () => {
     // First, create the scaffold
     coordinator.emitNotification("page.create", {
       name: "dashboard",
@@ -76,11 +76,14 @@ describe("Single-coordinator architecture", () => {
     });
     await tick();
 
-    // Coordinator gets stock data from finance instance, pushes update
+    // Coordinator gets stock data from finance instance, pushes diff update
     coordinator.emitNotification("page.update", {
       name: "dashboard",
-      selector: "#stock-panel",
-      html: `<div id="stock-panel"><span>TSLA: $250 ↑</span></div>`,
+      diff: [
+        "@@ -2,1 +2,1 @@",
+        "-        <div id=\"stock-panel\">Loading...</div>",
+        "+        <div id=\"stock-panel\"><span>TSLA: $250 ↑</span></div>",
+      ].join("\n"),
     });
     await tick();
 
@@ -88,11 +91,14 @@ describe("Single-coordinator architecture", () => {
     expect(page!.html).toContain("TSLA: $250");
     expect(page!.html).toContain("Loading..."); // news not yet updated
 
-    // Coordinator gets article from editor instance, pushes update
+    // Coordinator gets article from editor instance, pushes diff update
     coordinator.emitNotification("page.update", {
       name: "dashboard",
-      selector: "#news-panel",
-      html: `<div id="news-panel"><article>Breaking News</article></div>`,
+      diff: [
+        "@@ -3,1 +3,1 @@",
+        "-        <div id=\"news-panel\">Loading...</div>",
+        "+        <div id=\"news-panel\"><article>Breaking News</article></div>",
+      ].join("\n"),
     });
     await tick();
 
@@ -135,13 +141,18 @@ describe("Single-coordinator architecture", () => {
     await tick();
 
     // Simulate rapid stock updates aggregated by coordinator
+    let prev = "--";
     for (const price of [100, 101, 102, 103]) {
       coordinator.emitNotification("page.update", {
         name: "live",
-        selector: "#ticker",
-        html: `<div id="ticker">${price}</div>`,
+        diff: [
+          "@@ -1,1 +1,1 @@",
+          `-<html><body><div id="ticker">${prev}</div></body></html>`,
+          `+<html><body><div id="ticker">${price}</div></body></html>`,
+        ].join("\n"),
       });
       await tick();
+      prev = String(price);
     }
 
     const page = await storage.getPage("live");
