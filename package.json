@@ -1,6 +1,6 @@
 {
   "name": "aphtml",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "AI-first TypeScript SDK for dynamic WebView development on Android & iOS. Designed for LLM tool-calling: create, update, search, and reuse HTML pages and CSS/JS modules in mobile WebViews.",
   "keywords": [
     "webview",

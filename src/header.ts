@@ -219,7 +219,7 @@ function parseModuleMarkdown(
 // ---------------------------------------------------------------------------
 
 /** Generate an AP-PAGE-HEADER block to inject at the top of an HTML file */
-export function generatePageHeader(meta: Omit<PageMeta, "createdAt" | "updatedAt">): string {
+export function generatePageHeader(meta: Omit<PageMeta, "createdAt" | "updatedAt" | "version" | "parentVersion" | "versions">): string {
   const moduleLines = meta.modules.map((m) => `- ${m}`).join("\n");
   const today = new Date().toISOString().slice(0, 10);
   return [

@@ -21,6 +21,7 @@ import type {
   BridgeAdapter,
   ApPage,
   PageMeta,
+  VersionInfo,
 } from "../types";
 import {
   parsePageHeader,
@@ -61,6 +62,8 @@ export interface UpdatePageOptions {
   html?: string;
   /** Inline script to evaluate inside the live page */
   evalScript?: string;
+  /** Branch from this version instead of HEAD (creates a branch version like "1.0") */
+  fromVersion?: string;
 }
 
 export class PageRegistry {
@@ -90,6 +93,8 @@ export class PageRegistry {
         template: opts.template,
         createdAt: now,
         updatedAt: now,
+        version: "0",
+        parentVersion: undefined,
       };
     } else {
       meta = {
@@ -102,6 +107,8 @@ export class PageRegistry {
         template: opts.template,
         createdAt: now,
         updatedAt: now,
+        version: "0",
+        parentVersion: undefined,
       };
       if (!opts.skipHeader) {
         const header = generatePageHeader(meta);
@@ -109,7 +116,7 @@ export class PageRegistry {
       }
     }
 
-    const page: ApPage = { name: meta.name, html, meta };
+    const page: ApPage = { name: meta.name, html, meta, version: "0" };
     await this.storage.savePage(page);
     return page;
   }
@@ -118,12 +125,30 @@ export class PageRegistry {
   // Read
   // -------------------------------------------------------------------------
 
-  async get(name: string): Promise<ApPage | null> {
-    return this.storage.getPage(name);
+  async get(name: string, version?: string): Promise<ApPage | null> {
+    if (version && this.storage.getPageVersion) {
+      const page = await this.storage.getPageVersion(name, version);
+      if (page) {
+        await this.attachVersions(page);
+      }
+      return page;
+    }
+    const page = await this.storage.getPage(name);
+    if (page) {
+      await this.attachVersions(page);
+    }
+    return page;
   }
 
   async list(): Promise<PageMeta[]> {
     return this.storage.listPages();
+  }
+
+  /** Attach versions[] to a page's meta if storage supports it */
+  private async attachVersions(page: ApPage): Promise<void> {
+    if (this.storage.listPageVersions) {
+      page.meta.versions = await this.storage.listPageVersions(page.name);
+    }
   }
 
   /** Search pages by keyword in name / summary / appName */
@@ -150,8 +175,17 @@ export class PageRegistry {
     const now = new Date().toISOString();
 
     if (opts.fullHtml !== undefined) {
+      // Compute next version
+      const nextVersion = await this.nextVersion(name, opts.fromVersion);
+      const parentVersion = opts.fromVersion ?? existing.version;
+
       // Full replacement – re-parse or re-inject header
-      const newMeta: PageMeta = { ...existing.meta, updatedAt: now };
+      const newMeta: PageMeta = {
+        ...existing.meta,
+        updatedAt: now,
+        version: nextVersion,
+        parentVersion,
+      };
       let html = opts.fullHtml;
 
       if (!hasPageHeader(html)) {
@@ -165,17 +199,19 @@ export class PageRegistry {
         }
       }
 
-      const updated: ApPage = { name, html, meta: newMeta };
+      const updated: ApPage = { name, html, meta: newMeta, version: nextVersion };
       await this.storage.savePage(updated);
 
       if (this.bridge) {
         await this.bridge.showPage(name, this.injectBridgeJs(html, name));
       }
+      await this.attachVersions(updated);
       return updated;
     }
 
     // Partial update via browser-side selector patch
     if (opts.selector && opts.html !== undefined) {
+      const nextVersion = await this.nextVersion(name);
       if (this.bridge) {
         await this.bridge.patchPage(name, opts.selector, opts.html);
       }
@@ -188,18 +224,61 @@ export class PageRegistry {
       const updated: ApPage = {
         name,
         html: updatedHtml,
-        meta: { ...existing.meta, updatedAt: now },
+        meta: {
+          ...existing.meta,
+          updatedAt: now,
+          version: nextVersion,
+          parentVersion: existing.version,
+        },
+        version: nextVersion,
       };
       await this.storage.savePage(updated);
+      await this.attachVersions(updated);
       return updated;
     }
 
-    // Eval-only update
+    // Eval-only update (no version change)
     if (opts.evalScript && this.bridge) {
       await this.bridge.evalScript(name, opts.evalScript);
     }
 
     return existing;
+  }
+
+  /** Compute the next version string.
+   *  - Linear: HEAD integer + 1
+   *  - Branch from specific version: "{fromVersion}.{branchIndex}"
+   */
+  private async nextVersion(name: string, fromVersion?: string): Promise<string> {
+    if (!this.storage.listPageVersions) {
+      // Fallback: simple increment from existing page
+      const existing = await this.storage.getPage(name);
+      const cur = existing?.version ?? "0";
+      if (fromVersion && fromVersion !== cur) {
+        return `${fromVersion}.0`;
+      }
+      return String(parseInt(cur, 10) + 1);
+    }
+
+    const versions = await this.storage.listPageVersions(name);
+    const versionSet = new Set(versions.map(v => v.version));
+
+    if (fromVersion) {
+      // Branch: find next available "{fromVersion}.{n}"
+      let idx = 0;
+      while (versionSet.has(`${fromVersion}.${idx}`)) idx++;
+      return `${fromVersion}.${idx}`;
+    }
+
+    // Linear: find highest integer version and increment
+    let maxLinear = 0;
+    for (const v of versions) {
+      if (!v.version.includes(".")) {
+        const n = parseInt(v.version, 10);
+        if (n > maxLinear) maxLinear = n;
+      }
+    }
+    return String(maxLinear + 1);
   }
 
   // -------------------------------------------------------------------------

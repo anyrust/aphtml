@@ -160,7 +160,7 @@ describe("ApHtml single-coordinator via connectInstance", () => {
     const ap = new ApHtml({ storage, bridge: mockBridge });
 
     const coordinator = new MockTransport();
-    const bridge = ap.connectInstance(coordinator);
+    const { bridge } = ap.connectInstance(coordinator);
 
     // Coordinator pushes assembled page
     coordinator.emitNotification("page.create", {

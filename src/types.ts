@@ -45,6 +45,14 @@ export interface ApModule {
  * Metadata block parsed from an AP-PAGE-HEADER comment at the top of
  * each managed HTML page.
  */
+/** Compact info about a single version in the page history tree */
+export interface VersionInfo {
+  version: string;
+  parentVersion: string | null;
+  updatedAt: string;
+  summary?: string;
+}
+
 export interface PageMeta {
   /** Unique page id, e.g. "dashboard" */
   name: string;
@@ -62,6 +70,12 @@ export interface PageMeta {
   template?: string;
   createdAt: string;
   updatedAt: string;
+  /** Current version string — "0", "1", "2", "1.0", etc. */
+  version: string;
+  /** Which version this was derived from (null for v0) */
+  parentVersion?: string;
+  /** Compact version tree (included in get_page / list_pages responses) */
+  versions?: VersionInfo[];
 }
 
 /** Full page record including full HTML */
@@ -69,6 +83,8 @@ export interface ApPage {
   name: string;
   html: string;
   meta: PageMeta;
+  /** Version string — "0", "1", "2", "1.0", etc. */
+  version: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -93,6 +109,10 @@ export interface StorageAdapter {
   saveModule(mod: ApModule): Promise<void>;
   deleteModule(name: string): Promise<boolean>;
   listModules(): Promise<ModuleMeta[]>;
+
+  // Version-aware storage (optional, for backwards compat)
+  getPageVersion?(name: string, version: string): Promise<ApPage | null>;
+  listPageVersions?(name: string): Promise<VersionInfo[]>;
 }
 
 // ---------------------------------------------------------------------------
@@ -147,6 +167,12 @@ export interface BridgeAdapter {
    * Only works for pages with a <canvas> element.
    */
   stopRecording?(pageId: string): Promise<string>;
+
+  /**
+   * Return running state of pages (for deps_scan reverse lookup).
+   * Host app provides this data; SDK queries via BridgeAdapter.
+   */
+  getRunningPages?(): Record<string, { running: boolean; version: string | null }>;
 }
 
 // ---------------------------------------------------------------------------

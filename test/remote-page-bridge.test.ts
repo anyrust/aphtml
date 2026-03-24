@@ -293,7 +293,7 @@ describe("Dual-writer: local AI + remote instance", () => {
     expect(createResult.ok).toBe(true);
 
     // 2. Connect remote instance
-    const remoteBridge = ap.connectInstance(transport);
+    const { bridge: remoteBridge } = ap.connectInstance(transport);
 
     // 3. Remote AI (OpenClaw) pushes an update
     transport.emitNotification("page.update", {
@@ -311,7 +311,7 @@ describe("Dual-writer: local AI + remote instance", () => {
   });
 
   test("remote AI creates page, local AI searches and finds it", async () => {
-    const remoteBridge = ap.connectInstance(transport);
+    const { bridge: remoteBridge } = ap.connectInstance(transport);
 
     // 1. Remote instance creates a page
     transport.emitNotification("page.create", {
@@ -331,7 +331,7 @@ describe("Dual-writer: local AI + remote instance", () => {
   });
 
   test("both writers interleave without conflict", async () => {
-    const remoteBridge = ap.connectInstance(transport);
+    const { bridge: remoteBridge } = ap.connectInstance(transport);
 
     // Local creates
     await ap.exec("create_page", { name: "shared", html: "<html><body>v1</body></html>" });
@@ -357,7 +357,7 @@ describe("Dual-writer: local AI + remote instance", () => {
   });
 
   test("connectInstance with filter restricts remote access", async () => {
-    const remoteBridge = ap.connectInstance(transport, {
+    const { bridge: remoteBridge } = ap.connectInstance(transport, {
       filter: (method, params) => (params.name as string).startsWith("instance-"),
     });
 
@@ -410,7 +410,7 @@ describe("Scenario: user asks to calculate a table", () => {
     });
 
     // 2. Connect cloud instance (where OpenClaw lives)
-    const remoteBridge = ap.connectInstance(transport);
+    const { bridge: remoteBridge } = ap.connectInstance(transport);
 
     // 3. Simulate: cloud instance OpenClaw computes and pushes result
     // In reality: frontend LLM calls instance_rpc → OpenClaw calculates

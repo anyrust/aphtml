@@ -116,40 +116,23 @@ describe("NavRegistry – templates", () => {
 // Tool integration tests
 // ---------------------------------------------------------------------------
 
-describe("tool: list_nav_slots", () => {
-  test("returns registered slots", async () => {
+describe("removed tools: list_nav_slots, register_nav_slot", () => {
+  test("list_nav_slots is no longer a valid tool", async () => {
     const ap = makeAp(THREE_SLOTS);
     const res = await ap.exec("list_nav_slots", {});
-    expect(res.ok).toBe(true);
-    const d = res.data as { slots: NavSlot[]; summary: string };
-    expect(d.slots).toHaveLength(3);
-    expect(d.summary).toContain("home-tab");
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain("Unknown tool");
   });
 
-  test("returns empty when no slots registered", async () => {
-    const ap = makeAp([]);
-    const res = await ap.exec("list_nav_slots", {});
-    expect(res.ok).toBe(true);
-    const d = res.data as { slots: NavSlot[]; summary: string };
-    expect(d.slots).toHaveLength(0);
-  });
-});
-
-describe("tool: register_nav_slot", () => {
-  test("adds a new slot at runtime", async () => {
+  test("register_nav_slot is no longer a valid tool", async () => {
     const ap = makeAp([]);
     const res = await ap.exec("register_nav_slot", {
       id: "new-tab",
       label: "New",
       type: "tab",
-      order: 0,
-      description: "Freshly added",
     });
-    expect(res.ok).toBe(true);
-    // confirm it appears in list
-    const list = await ap.exec("list_nav_slots", {});
-    const d = list.data as { slots: NavSlot[] };
-    expect(d.slots.some(s => s.id === "new-tab")).toBe(true);
+    expect(res.ok).toBe(false);
+    expect(res.error).toContain("Unknown tool");
   });
 });
 

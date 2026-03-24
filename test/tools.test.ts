@@ -19,7 +19,7 @@ function makeApHtml(): { ap: ApHtml; bridge: MockBridge; storage: MemoryStorage 
 // ---------------------------------------------------------------------------
 
 describe("getTools()", () => {
-  it("returns all 14 tool schemas", () => {
+  it("returns all tool schemas", () => {
     const { ap } = makeApHtml();
     const tools = ap.getTools();
     expect(tools.length).toBe(AP_TOOLS.length);
@@ -113,26 +113,56 @@ describe("delete_module", () => {
   });
 });
 
-describe("summarize_modules", () => {
-  it("returns text summary", async () => {
+// ---------------------------------------------------------------------------
+// deps_scan (reverse dependency lookup)
+// ---------------------------------------------------------------------------
+
+describe("deps_scan", () => {
+  it("finds pages referencing a module", async () => {
     const { ap } = makeApHtml();
-    await ap.exec("create_module", {
-      name: "theme",
-      type: "css",
-      code: THEME_CSS,
-      purpose: "Color tokens",
-    });
-    const result = await ap.exec("summarize_modules", {});
+    // Create a module
+    await ap.exec("create_module", { name: "theme", type: "css", code: ":root{}" });
+    // Create a page that references the module
+    const html = `<!DOCTYPE html>
+<html>
+<head>
+  <link rel="stylesheet" href="./theme.css">
+</head>
+<body><p>Hello</p></body>
+</html>`;
+    await ap.exec("create_page", { name: "my-app", html });
+
+    const result = await ap.exec("deps_scan", { name: "theme" });
     expect(result.ok).toBe(true);
-    const data = result.data as { summary: string };
-    expect(data.summary).toContain("theme");
-    expect(data.summary).toContain("Color tokens");
+    const data = result.data as any;
+    expect(data.module).toBe("theme");
+    expect(data.referencedByPages.length).toBe(1);
+    expect(data.referencedByPages[0].name).toBe("my-app");
+  });
+
+  it("finds modules referencing another module", async () => {
+    const { ap } = makeApHtml();
+    await ap.exec("create_module", { name: "utils", type: "js", code: "export function foo(){}" });
+    await ap.exec("create_module", {
+      name: "app-logic",
+      type: "js",
+      code: "import { foo } from './utils.js';",
+    });
+
+    const result = await ap.exec("deps_scan", { name: "utils" });
+    expect(result.ok).toBe(true);
+    const data = result.data as any;
+    expect(data.referencedByModules.length).toBe(1);
+    expect(data.referencedByModules[0].name).toBe("app-logic");
+  });
+
+  it("returns error for unknown module", async () => {
+    const { ap } = makeApHtml();
+    const result = await ap.exec("deps_scan", { name: "nope" });
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("not found");
   });
 });
-
-// ---------------------------------------------------------------------------
-// Page tools
-// ---------------------------------------------------------------------------
 
 const SIMPLE_HTML = `<!DOCTYPE html>
 <html lang="en">
@@ -255,30 +285,104 @@ describe("delete_page", () => {
 });
 
 // ---------------------------------------------------------------------------
-// scan_deps
+// Page version history (CR-1)
 // ---------------------------------------------------------------------------
 
-describe("scan_deps", () => {
-  it("detects module and script references", async () => {
+describe("page version history", () => {
+  it("create_page returns version '0'", async () => {
     const { ap } = makeApHtml();
-    const html = `<!DOCTYPE html>
-<html>
-<head>
-  <link rel="stylesheet" href="./theme.css">
-  <script src="./app.js"></script>
-</head>
-<body>
-  <script type="module">
-    import { renderBarChart } from './chart-utils.js';
-  </script>
-</body>
-</html>`;
-    await ap.exec("create_page", { name: "scan-test", html, skipHeader: true } as never);
-    await ap.exec("create_module", { name: "theme", type: "css", code: ":root{}" });
-
-    const result = await ap.exec("scan_deps", { name: "scan-test" });
+    const result = await ap.exec("create_page", { name: "v-test", html: SIMPLE_HTML });
     expect(result.ok).toBe(true);
-    const data = result.data as { total: number; registryMatched: number };
-    expect(data.total).toBeGreaterThanOrEqual(3);
+    const data = result.data as any;
+    expect(data.version).toBe("0");
+  });
+
+  it("update_page auto-increments version", async () => {
+    const { ap } = makeApHtml();
+    await ap.exec("create_page", { name: "v-test", html: SIMPLE_HTML });
+    const r1 = await ap.exec("update_page", {
+      name: "v-test",
+      full_html: "<html><body>v1</body></html>",
+    });
+    expect(r1.ok).toBe(true);
+    expect((r1.data as any).version).toBe("1");
+
+    const r2 = await ap.exec("update_page", {
+      name: "v-test",
+      full_html: "<html><body>v2</body></html>",
+    });
+    expect((r2.data as any).version).toBe("2");
+  });
+
+  it("update_page with from_version creates branch", async () => {
+    const { ap } = makeApHtml();
+    await ap.exec("create_page", { name: "v-test", html: SIMPLE_HTML });
+    await ap.exec("update_page", {
+      name: "v-test",
+      full_html: "<html><body>v1</body></html>",
+    });
+    await ap.exec("update_page", {
+      name: "v-test",
+      full_html: "<html><body>v2</body></html>",
+    });
+
+    // Branch from v1
+    const branch = await ap.exec("update_page", {
+      name: "v-test",
+      full_html: "<html><body>branch from v1</body></html>",
+      from_version: "1",
+    });
+    expect(branch.ok).toBe(true);
+    expect((branch.data as any).version).toBe("1.0");
+    expect((branch.data as any).parentVersion).toBe("1");
+  });
+
+  it("get_page with version returns specific version", async () => {
+    const { ap } = makeApHtml();
+    await ap.exec("create_page", { name: "v-test", html: SIMPLE_HTML, summary: "initial" });
+    await ap.exec("update_page", {
+      name: "v-test",
+      full_html: "<html><body>Updated!</body></html>",
+    });
+
+    // Get HEAD (v1)
+    const head = await ap.exec("get_page", { name: "v-test" });
+    expect((head.data as any).html).toContain("Updated!");
+
+    // Get v0
+    const v0 = await ap.exec("get_page", { name: "v-test", version: "0" });
+    expect(v0.ok).toBe(true);
+    expect((v0.data as any).html).not.toContain("Updated!");
+  });
+
+  it("get_page includes versions[] in meta", async () => {
+    const { ap } = makeApHtml();
+    await ap.exec("create_page", { name: "v-test", html: SIMPLE_HTML });
+    await ap.exec("update_page", {
+      name: "v-test",
+      full_html: "<html><body>v1</body></html>",
+    });
+
+    const result = await ap.exec("get_page", { name: "v-test" });
+    const meta = (result.data as any).meta;
+    expect(meta.versions).toBeDefined();
+    expect(meta.versions.length).toBe(2);
+    expect(meta.versions[0].version).toBe("0");
+    expect(meta.versions[1].version).toBe("1");
+  });
+
+  it("list_pages includes version info", async () => {
+    const { ap } = makeApHtml();
+    await ap.exec("create_page", { name: "a", html: SIMPLE_HTML });
+    await ap.exec("update_page", {
+      name: "a",
+      full_html: "<html><body>v1</body></html>",
+    });
+
+    const list = await ap.exec("list_pages", {});
+    const pages = list.data as any[];
+    const pageA = pages.find((p) => p.name === "a");
+    expect(pageA.version).toBe("1");
+    expect(pageA.versions.length).toBe(2);
   });
 });

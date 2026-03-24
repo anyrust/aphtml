@@ -14,9 +14,11 @@
 |---|---|
 | sfhtml is desktop-only (Rust CLI) | Pure TypeScript SDK, works anywhere |
 | AI can't reuse existing CSS/JS on mobile | Module registry with AI-readable headers |
-| LLMs need structured interfaces | 14 MCP/OpenAI-compatible tool schemas |
+| LLMs need structured interfaces | 23 MCP/OpenAI-compatible tool schemas |
 | Native bridge varies (RN, Capacitor, iOS, Android) | Pluggable `BridgeAdapter` interface |
 | Storage varies per platform | Pluggable `StorageAdapter` interface |
+| No undo / version history for pages | Git-style version history with branch support |
+| Page WebView can't call back to instance | Bridge RPC Proxy — zero-token bidirectional channel |
 
 ---
 
@@ -74,7 +76,7 @@ await ap.exec("create_page", {
 Get MCP/OpenAI-compatible tool schemas:
 
 ```typescript
-const tools = ap.getTools(); // 14 tool definitions
+const tools = ap.getTools(); // 23 tool definitions
 
 // Execute a tool call from an LLM:
 const result = await ap.exec(toolName, toolArgs);
@@ -87,7 +89,7 @@ const result = await ap.exec(toolName, toolArgs);
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
-const server = new Server({ name: "aphtml", version: "0.1.0" }, { capabilities: { tools: {} } });
+const server = new Server({ name: "aphtml", version: "0.2.0" }, { capabilities: { tools: {} } });
 
 server.setRequestHandler(CallToolRequestSchema, async (req) => {
   const result = await ap.exec(req.params.name, req.params.arguments ?? {});
@@ -120,13 +122,13 @@ for (const call of completion.choices[0].message.tool_calls ?? []) {
 
 | Tool | Description |
 |---|---|
-| `create_page` | Create a new HTML page; auto-injects `AP-PAGE-HEADER` |
-| `update_page` | Full replace or targeted selector patch |
+| `create_page` | Create a new HTML page; auto-injects `AP-PAGE-HEADER`. Returns version `"0"`. |
+| `update_page` | Full replace or targeted selector patch. Auto-increments version. Optional `from_version` for branching. |
 | `show_page` | Display page in WebView via bridge |
-| `get_page` | Read full HTML (for AI to inspect before editing) |
-| `list_pages` | List all pages with metadata |
+| `get_page` | Read full HTML + version history. Optional `version` param to retrieve a specific version. |
+| `list_pages` | List all pages with metadata, versions |
 | `search_pages` | Search by keyword |
-| `delete_page` | Remove a page |
+| `delete_page` | Remove a page (all versions) |
 
 ### Module Tools
 
@@ -138,12 +140,11 @@ for (const call of completion.choices[0].message.tool_calls ?? []) {
 | `list_modules` | List all modules with metadata |
 | `delete_module` | Remove a module |
 
-### Utility Tools
+### Diagnostic Tools
 
 | Tool | Description |
 |---|---|
-| `scan_deps` | Scan a page for all CSS/JS references, cross-matched with registry |
-| `summarize_modules` | Compact text summary of all modules (for AI context injection) |
+| `deps_scan` | **Reverse dependency lookup** — given a module name, find all pages and modules that reference it |
 
 ---
 
@@ -200,6 +201,87 @@ User dashboard showing key metrics
 ## Changelog
 - 2026-03-22: initial
 AP-PAGE-HEADER END -->
+```
+
+---
+
+## Page Version History (v0.2.0)
+
+Every page maintains a git-style linear version history with branch support. **No new tools needed** — version info flows through existing responses.
+
+```typescript
+// create_page always starts at version "0"
+await ap.exec("create_page", { name: "my-app", html: "..." });
+// → version "0"
+
+// update_page auto-increments
+await ap.exec("update_page", { name: "my-app", full_html: "..." });
+// → version "1"
+await ap.exec("update_page", { name: "my-app", full_html: "..." });
+// → version "2"
+
+// Branch from a specific version
+await ap.exec("update_page", { name: "my-app", full_html: "...", from_version: "1" });
+// → version "1.0" (branch from v1)
+
+// Get a specific version
+const v0 = await ap.exec("get_page", { name: "my-app", version: "0" });
+
+// Revert workflow: get old version, update with its content
+const old = await ap.exec("get_page", { name: "my-app", version: "1" });
+await ap.exec("update_page", { name: "my-app", full_html: old.data.html });
+// → version "3" (content of v1)
+```
+
+Version info is included in every response:
+
+```json
+{
+  "ok": true,
+  "data": {
+    "name": "my-app",
+    "html": "...",
+    "meta": {
+      "version": "2",
+      "parentVersion": "1",
+      "versions": [
+        { "version": "0", "parentVersion": null, "updatedAt": "..." },
+        { "version": "1", "parentVersion": "0", "updatedAt": "..." },
+        { "version": "2", "parentVersion": "1", "updatedAt": "..." },
+        { "version": "1.0", "parentVersion": "1", "updatedAt": "..." }
+      ]
+    }
+  }
+}
+```
+
+---
+
+## Bridge RPC Proxy (v0.2.0)
+
+Pages can call back to the cloud instance via `__aphtml.call()` — a zero-token bidirectional channel. The SDK proxies RPC calls through the existing WebSocket, so page HTML never contains credentials.
+
+```
+Page WebView                     aphtml SDK                        Instance Daemon
+────────────                     ──────────                        ───────────────
+__aphtml.call('fs.read',         bridge.onMessage(msg)
+  {path:'/tmp/x'})         ──►    filter() → transport.call()  ──►  daemon handles
+  ◄── __aphtml._rpcResolve()   ◄── bridge.evalScript()          ◄──  result
+```
+
+**Inside page HTML:**
+```html
+<script>
+  const content = await __aphtml.call('fs.read', { path: '/tmp/data.json' });
+  const result = await __aphtml.call('agent.execute', { prompt: 'Analyze...' });
+</script>
+```
+
+**Host app setup (whitelist required, secure by default):**
+```typescript
+const { bridge, rpc } = ap.connectInstance(transport, {
+  rpcFilter: (pageId, method) => ['fs.read', 'agent.execute'].includes(method),
+});
 ```
 
 ---
@@ -376,8 +458,9 @@ Works in Node.js (`ws` package) and React Native / browser (native `WebSocket`) 
 Connect a single cloud instance and receive page mutations:
 
 ```typescript
-const bridge = ap.connectInstance(transport, {
+const { bridge, rpc } = ap.connectInstance(transport, {
   filter: (method, params) => allowedPages.has(params.name as string),
+  rpcFilter: (pageId, method, params) => allowedRpcMethods.has(method),
 });
 
 // Now the cloud instance can push pages:
@@ -385,8 +468,12 @@ const bridge = ap.connectInstance(transport, {
 //   { method: "page.update", params: { name: "dashboard", selector: "#chart", html: "..." } }
 //   { method: "page.show",   params: { name: "dashboard" } }
 
+// And pages can call back to the instance (via rpcFilter whitelist):
+//   __aphtml.call('fs.read', { path: '/tmp/data.json' })  → proxied to daemon
+
 // Later:
 bridge.stop();
+rpc.stop();
 ```
 
 ---
@@ -415,7 +502,7 @@ const ap = new ApHtml({ storage: new MemoryStorage(), bridge: myBridge });
 const transport = new DaemonTransport({ url: "ws://coordinator:8080/rpc" });
 await transport.connect();
 
-const { bridge, result } = await ap.initGroup(transport, {
+const { bridge, rpc, result } = await ap.initGroup(transport, {
   coordinator: "main",
   members: [
     { role: "main",    host: "10.0.1.1", wsPort: 8080 },
@@ -525,14 +612,15 @@ bridge.simulateMessage({ type: "user:click", data: { id: "btn" } });
 ## Recommended Agent Workflow
 
 ```
-1. summarize_modules   → understand available assets
+1. list_modules        → understand available assets
 2. search_pages        → check if similar page exists
-3. get_page            → read existing page before editing
+3. get_page            → read existing page before editing (includes version history)
 4. create_module       → add new CSS/JS if needed
-5. create_page         → build new page using existing modules
-6. scan_deps           → verify all deps are known
+5. create_page         → build new page using existing modules (version "0")
+6. deps_scan           → reverse-check which pages/modules reference a module
 7. show_page           → render in WebView
-8. update_page         → apply AI-driven corrections live
+8. update_page         → apply AI-driven corrections live (auto-increments version)
+9. get_page(version)   → retrieve a previous version to revert or branch
 ```
 
 ---
@@ -545,16 +633,17 @@ aphtml/
     types.ts              Core interfaces + Group/Transport/Cloud types
     header.ts             AP-PAGE-HEADER / AP-MODULE-HEADER parser & generator
     deps-scanner.ts       Scan HTML deps (mirrors sfhtml module_deps.rs)
-    tools.ts              14 LLM-callable tool schemas + executor
+    tools.ts              23 LLM-callable tool schemas + executor
     index.ts              Public API: ApHtml class (exec, connectInstance, initGroup)
     storage/
       adapter.ts          StorageAdapter interface
-      memory.ts           MemoryStorage (built-in, volatile)
+      memory.ts           MemoryStorage (built-in, volatile, version-aware)
     bridge/
-      adapter.ts          BridgeAdapter interface + BRIDGE_CLIENT_JS snippet
+      adapter.ts          BridgeAdapter interface + BRIDGE_CLIENT_JS snippet (with RPC)
       mock.ts             MockBridge for testing
       live-bridge.ts      LiveBridge — WebSocket real-time bridge
       remote-page-bridge.ts  RemotePageBridge — cloud → frontend page sync
+      rpc-proxy.ts        BridgeRpcProxy — Page ↔ Instance bidirectional RPC
     transport/
       daemon-transport.ts JSON-RPC 2.0 over WebSocket (auto-reconnect, auth)
       mock.ts             MockTransport for testing

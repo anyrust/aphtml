@@ -67,6 +67,9 @@ export const BRIDGE_CLIENT_JS = `
 <script data-aphtml-bridge>
 (function(){
   window.__aphtml = window.__aphtml || {};
+  window.__aphtml._rpcSeq = 0;
+  window.__aphtml._pending = {};
+
   window.__aphtml.post = function(type, data) {
     var msg = JSON.stringify({ type: type, data: data });
     if (window.ReactNativeWebView) {
@@ -79,6 +82,37 @@ export const BRIDGE_CLIENT_JS = `
       window.parent.postMessage({ __aphtml: true, type: type, data: data }, '*');
     }
   };
+
+  window.__aphtml.call = function(method, params) {
+    return new Promise(function(resolve, reject) {
+      var id = '__rpc_' + (++window.__aphtml._rpcSeq);
+      window.__aphtml._pending[id] = { resolve: resolve, reject: reject };
+      window.__aphtml.post('rpc', { id: id, method: method, params: params });
+      setTimeout(function() {
+        if (window.__aphtml._pending[id]) {
+          window.__aphtml._pending[id].reject(new Error('RPC timeout'));
+          delete window.__aphtml._pending[id];
+        }
+      }, 30000);
+    });
+  };
+
+  window.__aphtml._rpcResolve = function(msg) {
+    var p = window.__aphtml._pending[msg.id];
+    if (p) {
+      p.resolve(msg.result);
+      delete window.__aphtml._pending[msg.id];
+    }
+  };
+
+  window.__aphtml._rpcReject = function(msg) {
+    var p = window.__aphtml._pending[msg.id];
+    if (p) {
+      p.reject(new Error(msg.error));
+      delete window.__aphtml._pending[msg.id];
+    }
+  };
+
   // Signal that the bridge is ready
   window.__aphtml.post('bridge:ready', { url: location.href });
 })();

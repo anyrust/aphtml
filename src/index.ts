@@ -32,6 +32,7 @@ export type {
   PageMeta,
   ModuleMeta,
   ModuleType,
+  VersionInfo,
   StorageAdapter,
   BridgeAdapter,
   BridgeMessage,
@@ -108,6 +109,7 @@ export { CloudManager } from "./cloud/cloud-manager";
 export { FileProcessor, LocalTextProvider } from "./file/file-processor";
 export { MockVnc, type VncCall } from "./vnc/mock";
 export { RemotePageBridge, type RemotePageBridgeOptions, type RemoteMutation } from "./bridge/remote-page-bridge";
+export { BridgeRpcProxy, type BridgeRpcProxyOptions } from "./bridge/rpc-proxy";
 
 import type { ApHtmlOptions, ApTool, ToolResult, TransportAdapter, GroupConfig, GroupInitResult } from "./types";
 import type { RawArgs } from "./tools";
@@ -117,6 +119,7 @@ import { NavRegistry } from "./registry/nav-registry";
 import { LogRegistry } from "./registry/log-registry";
 import { ToolRegistry } from "./registry/tool-registry";
 import { RemotePageBridge } from "./bridge/remote-page-bridge";
+import { BridgeRpcProxy } from "./bridge/rpc-proxy";
 import { AP_TOOLS, executeToolCall } from "./tools";
 
 // ---------------------------------------------------------------------------
@@ -238,8 +241,9 @@ export class ApHtml {
     transport: TransportAdapter,
     opts?: {
       filter?: (method: string, params: Record<string, unknown>) => boolean;
+      rpcFilter?: (pageId: string, method: string, params: unknown) => boolean;
     },
-  ): RemotePageBridge {
+  ): { bridge: RemotePageBridge; rpc: BridgeRpcProxy } {
     const bridge = new RemotePageBridge({
       transport,
       pages: this.pages,
@@ -247,7 +251,17 @@ export class ApHtml {
       filter: opts?.filter,
     });
     bridge.start();
-    return bridge;
+
+    const rpc = new BridgeRpcProxy({
+      bridge: this.opts.bridge!,
+      transport,
+      filter: opts?.rpcFilter,
+    });
+    if (this.opts.bridge) {
+      rpc.start();
+    }
+
+    return { bridge, rpc };
   }
 
   // -------------------------------------------------------------------------
@@ -278,15 +292,16 @@ export class ApHtml {
     config: GroupConfig,
     opts?: {
       filter?: (method: string, params: Record<string, unknown>) => boolean;
+      rpcFilter?: (pageId: string, method: string, params: unknown) => boolean;
     },
-  ): Promise<{ bridge: RemotePageBridge; result: GroupInitResult }> {
+  ): Promise<{ bridge: RemotePageBridge; rpc: BridgeRpcProxy; result: GroupInitResult }> {
     // Send group configuration to coordinator
     const result = await transport.call<GroupInitResult>("group.init", config);
 
     // Wire up page mutation bridge from coordinator
-    const bridge = this.connectInstance(transport, opts);
+    const { bridge, rpc } = this.connectInstance(transport, opts);
 
-    return { bridge, result };
+    return { bridge, rpc, result };
   }
 
 }

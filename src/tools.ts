@@ -5,7 +5,7 @@
  *   1. MCP / OpenAI-compatible tool schemas  (`AP_TOOLS`)
  *   2. A tool executor function               (built into ApHtml.exec())
  *
- * All 26 tools are designed to be called directly by an AI agent.
+ * All 23 tools are designed to be called directly by an AI agent.
  * Each tool returns a structured JSON-serialisable result.
  *
  * Tool list:
@@ -13,9 +13,8 @@
  *                    list_pages, search_pages, delete_page
  *   Module tools     create_module, update_module, get_module,
  *                    list_modules, delete_module
- *   Utility tools    scan_deps, summarize_modules
- *   Nav tools        list_nav_slots, register_nav_slot,
- *                    list_page_templates, search_page_templates
+ *   Diagnostic tools deps_scan
+ *   Nav tools        list_page_templates, search_page_templates
  *   Observe tools    eval_script, get_logs, clear_logs,
  *                    set_log_trigger, remove_log_trigger,
  *                    take_screenshot, start_recording, stop_recording
@@ -26,7 +25,6 @@ import type { PageRegistry } from "./registry/page-registry";
 import type { ModuleRegistry } from "./registry/module-registry";
 import type { NavRegistry } from "./registry/nav-registry";
 import type { LogRegistry } from "./registry/log-registry";
-import { scanDeps } from "./deps-scanner";
 
 // ---------------------------------------------------------------------------
 // Schema definitions (MCP-compatible)
@@ -93,7 +91,8 @@ export const AP_TOOLS: ApTool[] = [
     description:
       "Update an existing page. Use 'full_html' to replace the entire content, " +
       "or 'selector' + 'html' for a targeted partial update (recommended for small changes). " +
-      "Partial updates are applied live in the WebView via the bridge.",
+      "Partial updates are applied live in the WebView via the bridge. " +
+      "Creates a new version automatically. Use 'from_version' to branch from a specific version.",
     inputSchema: {
       type: "object",
       properties: {
@@ -117,6 +116,12 @@ export const AP_TOOLS: ApTool[] = [
           type: "string",
           description: "JavaScript to evaluate inside the live page (e.g. update state).",
         },
+        from_version: {
+          type: "string",
+          description:
+            "Branch from this version instead of HEAD. Creates a branch version like '1.0'. " +
+            "Omit to auto-increment linearly from HEAD.",
+        },
       },
       required: ["name"],
     },
@@ -138,11 +143,18 @@ export const AP_TOOLS: ApTool[] = [
     name: "get_page",
     description:
       "Retrieve the full HTML source of a page. " +
-      "Call this before editing to understand current content.",
+      "Call this before editing to understand current content. " +
+      "Returns version info and version history tree.",
     inputSchema: {
       type: "object",
       properties: {
         name: { type: "string", description: "Page identifier." },
+        version: {
+          type: "string",
+          description:
+            "Optional version to retrieve (e.g. '0', '1', '1.0'). " +
+            "Omit to get the latest HEAD version.",
+        },
       },
       required: ["name"],
     },
@@ -266,65 +278,25 @@ export const AP_TOOLS: ApTool[] = [
     },
   },
 
-  // ---- Utility tools -------------------------------------------------------
+  // ---- Diagnostic tools ---------------------------------------------------
   {
-    name: "scan_deps",
+    name: "deps_scan",
     description:
-      "Scan a page for all CSS/JS dependency references ( import statements, <script src>, " +
-      "<link rel=stylesheet>, @import). Cross-references against the module registry. " +
-      "Returns a dependency report with registry matching info.",
+      "Reverse dependency lookup: given a module name, find all pages and modules that reference it. " +
+      "Essential for refactoring, cleanup, and impact assessment before modifying a shared module.",
     inputSchema: {
       type: "object",
       properties: {
-        name: { type: "string", description: "Page identifier to scan." },
+        name: {
+          type: "string",
+          description: "Module name to look up reverse dependencies for.",
+        },
       },
       required: ["name"],
     },
   },
-  {
-    name: "summarize_modules",
-    description:
-      "Return a compact text summary of all modules – ideal for injecting into AI context " +
-      "so the agent knows what style/utility assets are available before writing new HTML.",
-    inputSchema: {
-      type: "object",
-      properties: {},
-    },
-  },
 
   // ---- Nav tools -----------------------------------------------------------
-  {
-    name: "list_nav_slots",
-    description:
-      "List all navigation slots registered in the App (tabs, modals, drawers, etc.). " +
-      "Call this FIRST when the user asks to open or navigate to a page, " +
-      "so you know which slot id to use with show_page or create_page.",
-    inputSchema: {
-      type: "object",
-      properties: {},
-    },
-  },
-  {
-    name: "register_nav_slot",
-    description:
-      "Register a new navigation slot (e.g. a new tab or modal location). " +
-      "The host app normally seeds slots at startup; use this to add one at runtime.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        id: { type: "string", description: "Unique slot id, e.g. 'explore-tab'." },
-        label: { type: "string", description: "Human-readable name, e.g. 'Explore'." },
-        type: {
-          type: "string",
-          enum: ["tab", "modal", "drawer", "overlay", "inline", "fullscreen"],
-          description: "Visual placement pattern.",
-        },
-        order: { type: "number", description: "Display order for tabs (0 = leftmost)." },
-        description: { type: "string", description: "Short description for the AI." },
-      },
-      required: ["id", "label", "type"],
-    },
-  },
   {
     name: "list_page_templates",
     description:
@@ -508,7 +480,7 @@ export async function executeToolCall(
         if (args.show === true) {
           try { await pages.show(page.name); } catch { /* bridge may not be configured */ }
         }
-        return { ok: true, data: page.meta };
+        return { ok: true, data: { ...page.meta, version: page.version } };
       }
 
       case "update_page": {
@@ -517,6 +489,7 @@ export async function executeToolCall(
           selector: args.selector ? String(args.selector) : undefined,
           html: args.html !== undefined ? String(args.html) : undefined,
           evalScript: args.eval_script ? String(args.eval_script) : undefined,
+          fromVersion: args.from_version ? String(args.from_version) : undefined,
         });
         return { ok: true, data: page.meta };
       }
@@ -527,7 +500,8 @@ export async function executeToolCall(
       }
 
       case "get_page": {
-        const page = await pages.get(String(args.name));
+        const version = args.version ? String(args.version) : undefined;
+        const page = await pages.get(String(args.name), version);
         if (!page) throw new Error(`Page "${args.name}" not found.`);
         return { ok: true, data: { name: page.name, html: page.html, meta: page.meta } };
       }
@@ -583,37 +557,77 @@ export async function executeToolCall(
         return { ok: true, data: { deleted, name: args.name } };
       }
 
-      // ---- Utility tools ---------------------------------------------------
-      case "scan_deps": {
-        const page = await pages.get(String(args.name));
-        if (!page) throw new Error(`Page "${args.name}" not found.`);
-        const result = await scanDeps(page.name, page.html, modules);
-        return { ok: true, data: result };
-      }
+      // ---- Diagnostic tools -------------------------------------------------
+      case "deps_scan": {
+        const moduleName = String(args.name);
+        const mod = await modules.get(moduleName);
+        if (!mod) throw new Error(`Module "${moduleName}" not found.`);
 
-      case "summarize_modules": {
-        const summary = await modules.summarize();
-        return { ok: true, data: { summary } };
+        // Scan all pages for references to this module
+        const allPages = await pages.list();
+        const referencedByPages: Array<{
+          name: string;
+          version: string;
+          title: string | undefined;
+          running: boolean;
+          runningVersion: string | null;
+        }> = [];
+
+        for (const pm of allPages) {
+          const page = await pages.get(pm.name);
+          if (!page) continue;
+          if (pageReferencesModule(page.html, moduleName)) {
+            let running = false;
+            let runningVersion: string | null = null;
+            // Check running state via bridge if available
+            if ((pages as any).bridge?.getRunningPages) {
+              const runningPages = (pages as any).bridge.getRunningPages();
+              const rp = runningPages?.[pm.name];
+              if (rp) {
+                running = rp.running;
+                runningVersion = rp.version;
+              }
+            }
+            referencedByPages.push({
+              name: pm.name,
+              version: pm.version ?? "0",
+              title: pm.title,
+              running,
+              runningVersion,
+            });
+          }
+        }
+
+        // Scan all modules for references to this module
+        const allModules = await modules.list();
+        const referencedByModules: Array<{
+          name: string;
+          importedAs: string;
+        }> = [];
+
+        for (const mm of allModules) {
+          if (mm.name === moduleName) continue;
+          const otherMod = await modules.get(mm.name);
+          if (!otherMod) continue;
+          if (moduleReferencesModule(otherMod.code, moduleName)) {
+            referencedByModules.push({
+              name: mm.name,
+              importedAs: moduleName,
+            });
+          }
+        }
+
+        return {
+          ok: true,
+          data: {
+            module: moduleName,
+            referencedByPages,
+            referencedByModules,
+          },
+        };
       }
 
       // ---- Nav tools -------------------------------------------------------
-      case "list_nav_slots": {
-        if (!nav) return { ok: true, data: { slots: [], summary: "(no nav registry)" } };
-        return { ok: true, data: { slots: nav.listSlots(), summary: nav.summarizeSlots() } };
-      }
-
-      case "register_nav_slot": {
-        if (!nav) throw new Error("NavRegistry not configured.");
-        const slot = nav.registerSlot({
-          id: String(args.id),
-          label: String(args.label),
-          type: args.type as NavSlot["type"],
-          order: args.order !== undefined ? Number(args.order) : undefined,
-          description: args.description ? String(args.description) : undefined,
-        });
-        return { ok: true, data: slot };
-      }
-
       case "list_page_templates": {
         if (!nav) return { ok: true, data: { templates: [] } };
         const query = args.query ? String(args.query) : "";
@@ -712,4 +726,49 @@ export async function executeToolCall(
     const message = err instanceof Error ? err.message : String(err);
     return { ok: false, error: message };
   }
+}
+
+// ---------------------------------------------------------------------------
+// deps_scan helpers (reverse dependency detection)
+// ---------------------------------------------------------------------------
+
+/** Check if an HTML page references a module by name */
+function pageReferencesModule(html: string, moduleName: string): boolean {
+  // Check for <script type="aphtml/module" name="...">
+  const apModuleRe = new RegExp(
+    `<script[^>]+type\\s*=\\s*["']aphtml/module["'][^>]+name\\s*=\\s*["']${escapeRegex(moduleName)}["']`,
+    "i"
+  );
+  if (apModuleRe.test(html)) return true;
+  // Check alt attr order
+  const apModuleAltRe = new RegExp(
+    `<script[^>]+name\\s*=\\s*["']${escapeRegex(moduleName)}["'][^>]+type\\s*=\\s*["']aphtml/module["']`,
+    "i"
+  );
+  if (apModuleAltRe.test(html)) return true;
+  // Check import/require statements
+  const importRe = new RegExp(
+    `(?:import\\s+.*?from\\s+|import\\s*\\(\\s*|require\\s*\\(\\s*)['"](?:.*?\\/)?${escapeRegex(moduleName)}(?:\\.(?:js|css))?['"]`,
+    "i"
+  );
+  if (importRe.test(html)) return true;
+  // Check src/href attributes
+  const srcRe = new RegExp(
+    `(?:src|href)\\s*=\\s*["'](?:.*?\\/)?${escapeRegex(moduleName)}(?:\\.(?:js|css))?["']`,
+    "i"
+  );
+  return srcRe.test(html);
+}
+
+/** Check if a module's code references another module by name */
+function moduleReferencesModule(code: string, moduleName: string): boolean {
+  const importRe = new RegExp(
+    `(?:import\\s+.*?from\\s+|import\\s*\\(\\s*|require\\s*\\(\\s*)['"](?:.*?\\/)?${escapeRegex(moduleName)}(?:\\.(?:js|css))?['"]`,
+    "i"
+  );
+  return importRe.test(code);
+}
+
+function escapeRegex(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
