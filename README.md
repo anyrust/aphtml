@@ -19,6 +19,7 @@
 | Storage varies per platform | Pluggable `StorageAdapter` interface |
 | No undo / version history for pages | Git-style version history with branch support |
 | Page WebView can't call back to instance | Bridge RPC Proxy — zero-token bidirectional channel |
+| Full HTML output wastes tokens on small edits | Unified diff updates — AI sends only changed lines |
 
 ---
 
@@ -89,7 +90,7 @@ const result = await ap.exec(toolName, toolArgs);
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 
-const server = new Server({ name: "aphtml", version: "0.2.0" }, { capabilities: { tools: {} } });
+const server = new Server({ name: "aphtml", version: "0.2.1" }, { capabilities: { tools: {} } });
 
 server.setRequestHandler(CallToolRequestSchema, async (req) => {
   const result = await ap.exec(req.params.name, req.params.arguments ?? {});
